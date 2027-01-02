@@ -1,0 +1,9 @@
+# Samsung Galaxy S9+ (SM-G9650) Rear 2x Telephoto: Samsung S5K3M3 + AK7374_T/AK7375 (7-000f)
+role = "telephoto"
+zoom = 2.0
+
+[focus]
+# 12-bit closed-loop Hall DAC (0..4095); trims mechanical end-stops past infinity/macro.
+# Factory initialCode=200 (10b -> ~800 12b), indoor/room ~480-900, macro ~2500.
+travel = [200, 2900]
+start = 720

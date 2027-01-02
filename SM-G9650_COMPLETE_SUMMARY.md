@@ -21,7 +21,7 @@
 | **后置主摄（1× 广角）** | Sony `IMX345` (`22-001a`, 12MP 3 层堆叠 `1Gb DRAM`) | 完整连续高帧率（`4032×3024@44.83fps` / `4032×2268@60.07fps` / `2016×1134@240.28fps`）+ 片上 `1Gb DRAM` 超慢动作（**`1280×720 @ 480 / 960 fps` 独立 `VC=1` 满帧 `188/188` 零告警**） | 已验证 |
 | **后置 2× 长焦** | Samsung `S5K3M3` (`23-002d`, 12MP) | 7 档高帧率模式（`4032×3024@30fps` / `4032×2268@42.52fps` / `2016×1512@62.24fps` / `1920×1080@87.97fps` / `1008×756@118.33fps`） | 已验证 |
 | **前置摄像头** | Sony `IMX320` (`23-0010`, 8MP) | 4 档高帧率模式（`3264×2448@30.01fps` / `2640×1980@37.95fps` / `1632×1224@59.94fps` / `800×600@120.30fps`），修复 `get_selection` 选区告警 | 已验证 |
-| **三摄闭环自动对焦** | 3× `AK7375/AK7374/AK7372` (`4-000c` / `7-000f` / `7-000c`) | 全三摄 12-bit (`0..4095`) 闭环 VCM 自动对焦，已接入 `braun` 扫焦与 `s9cam-ctl focus` | 已验证 |
+| **三摄闭环自动对焦 & 2D 追踪** | 3× `AK7375/AK7374/AK7372` (`4-000c` / `7-000f` / `7-000c`) | 全三摄 12-bit (`0..4095`) 闭环 Hall VCM 行程标定（`imx345 [320,3300]/960`、`s5k3m3 [200,2900]/720`、`imx320 [180,2500]/640`）+ 定制优化 `braun`（2D 16×16 ZNCC 目标对焦追踪、无呼吸方向记忆爬山、高光散景抑制、ROI 加权零拉风箱 CAF 与弱光深度失焦防误锁回退；`IMX345` 点按对焦 **`1207 ms → 402 ms` 提速 3.0×**） | 已验证 |
 | **后置双摄光学防抖** | Samsung `Rumba S6 Dual-OIS` (`4-0024`) | 广角 + 长焦双镜组 OIS（`FW=36380050`），支持引用计数 **Auto-OIS**（主摄自动 `STILL`、长焦自动 `ZOOM`、双摄并发 `0x03`、停流自动断电）+ 与可变光圈归中互锁 | 已验证 |
 | **后置可变光圈** | AKM `AK7372` (`4-004c`) | 物理 `f/1.5 ↔ f/2.4` 机械双光圈实时切换（含霍尔闭环反馈） | 已验证 |
 | **相机软件栈 & 方向** | `braun` (Vulkan GPU ISP) + `libcamera 0.7.2` (Adreno 630 GPU SoftISP) + `PipeWire` / `WirePlumber` | 标准主线 Linux SDM845 竖屏 `rotation`（后置 `270` → 顺时针 `90°` `3024×4032`；前置 `90` → 顺时针 `270°`+镜像 `2448×3264`）；`braun` 识别 `1× main` + `2× telephoto`；PipeWire 三摄友好命名并隐藏冗余原始 `camss` 节点 | 已验证 |
@@ -60,7 +60,8 @@
   - `usr/local/bin/s9cam-ctl`、`usr/local/bin/s9-slomo`
   - `usr/lib/modules/7.1.0-rc1-ztos-sdm845/denial/ambient-display.json`（由 `systemd-tmpfiles` 每次启动同步到 `/etc/denial/ambient-display.json`）
   - `etc/udev/rules.d/90-s9p-perms.rules`、`90-s9plus-camera-hw.rules`
-  - `etc/braun/{imx345,s5k3m3}.toml`、`usr/share/braun/sensors/{imx345,s5k3m3,imx320}.toml`
+  - `etc/braun/{imx345,s5k3m3,imx320}.toml` & `usr/lib/modules/7.1.0-rc1-ztos-sdm845/braun/*.toml`（三摄 `[focus]` 12-bit Hall VCM 行程标定）、`usr/share/braun/sensors/{imx345,s5k3m3,imx320}.toml`
+  - `tools/braun-af-tracking.patch` & `tools/build-braun-s9.sh`：`braun` 自动对焦与 2D ZNCC 目标对焦追踪优化补丁及一键交叉编译脚本
   - `usr/share/libcamera/ipa/simple/{imx345,s5k3m3,imx320}.yaml`
   - `etc/wireplumber/wireplumber.conf.d/60-s9plus-cameras.conf`
 - `tools/oled-calibration/`：ColorMunki 实测 ICC 配置文件 `s9plus-colormunki-d65.icc`、裸 DRM 光谱测绘与 2D 空间烧屏定位工具及两份计量报告。

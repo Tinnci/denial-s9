@@ -1,2 +1,9 @@
+# Samsung Galaxy S9+ (SM-G9650) Rear 1x Wide Main: Sony IMX345 + AK7374/AK7375 (4-000c)
 role = "main"
 zoom = 1.0
+
+[focus]
+# 12-bit closed-loop Hall DAC (0..4095); trims mechanical end-stops past infinity/macro.
+# Factory initialCode=300 (10b -> ~1200 12b), indoor/room ~860, macro ~2900.
+travel = [320, 3300]
+start = 960

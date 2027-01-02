@@ -1,0 +1,9 @@
+# Samsung Galaxy S9+ (SM-G9650) Front 8MP AF: Sony IMX320 + AK7372/AK7374 (7-000c)
+role = "main"
+facing = "front"
+
+[focus]
+# 12-bit closed-loop Hall DAC (0..4095); trims mechanical end-stops past infinity/macro.
+# Factory initialCode=144 (10b -> ~576 12b), ceiling ~384, selfie ~700-1400, macro ~2200.
+travel = [180, 2500]
+start = 640

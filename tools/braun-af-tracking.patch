@@ -1,0 +1,1840 @@
+diff --git a/services/camera/braun/src/isp.rs b/services/camera/braun/src/isp.rs
+index de423e3..8571bd8 100644
+--- a/services/camera/braun/src/isp.rs
++++ b/services/camera/braun/src/isp.rs
+@@ -438,13 +438,37 @@ impl Stats {
+ /// signatures: ~0.01-0.03 when still (even at high ISO), > 0.14 when framing
+ /// or foreground subjects change.
+ pub fn signature_diff(a: &[f32; ZONES_X * ZONES_Y], b: &[f32; ZONES_X * ZONES_Y]) -> f32 {
++    signature_diff_at(a, b, 0.5, 0.5)
++}
++
++/// Target-weighted mean absolute difference between two normalized 16x12 scene
++/// signatures, emphasizing changes around the active AF / tracked target
++/// `(tx, ty)` in 0..1 coordinates so distant background motion does not cause
++/// false CAF hunting while subject motion triggers promptly.
++pub fn signature_diff_at(
++    a: &[f32; ZONES_X * ZONES_Y],
++    b: &[f32; ZONES_X * ZONES_Y],
++    tx: f32,
++    ty: f32,
++) -> f32 {
++    let tx = if tx.is_finite() { tx.clamp(0.0, 1.0) } else { 0.5 };
++    let ty = if ty.is_finite() { ty.clamp(0.0, 1.0) } else { 0.5 };
++    let cx = tx * ZONES_X as f32 - 0.5;
++    let cy = ty * ZONES_Y as f32 - 0.5;
+     let mut diff_sum = 0.0f32;
+     let mut w_sum = 0.0f32;
+     for zy in 0..ZONES_Y {
+-        let inner_y = (ZONES_Y / 4..ZONES_Y - ZONES_Y / 4).contains(&zy);
++        let dy = (zy as f32 - cy) / 2.25;
+         for zx in 0..ZONES_X {
+-            let inner_x = (ZONES_X / 4..ZONES_X - ZONES_X / 4).contains(&zx);
+-            let w = if inner_x && inner_y { 2.0 } else { 1.0 };
++            let dx = (zx as f32 - cx) / 3.0;
++            let d2 = dx * dx + dy * dy;
++            let w = if d2 <= 1.0 {
++                4.0
++            } else if d2 <= 3.0 {
++                1.5
++            } else {
++                0.4
++            };
+             let i = zy * ZONES_X + zx;
+             diff_sum += w * (a[i] - b[i]).abs();
+             w_sum += w;
+@@ -1745,20 +1769,49 @@ pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32)
+     focus_score(bgra, width, height, x, y, 1.0)
+ }
+ 
++/// Reusable scratch buffers for [`focus_score_with_scratch`] to avoid per-frame
++/// heap allocations during preview CAF and AF sweeps.
++#[derive(Default)]
++pub struct AfScratch {
++    tmp: Vec<f32>,
++    smooth: Vec<f32>,
++    clipped: Vec<u8>,
++}
++
+ /// Noise-resistant, center-weighted multi-band Tenengrad focus metric around
+ /// (`x`, `y`) in 0..1 preview coordinates.
+ ///
+ /// Applies a 3x3 binomial (1-2-1) pre-filter before central-difference
+ /// gradients so Nyquist single-pixel noise has zero response, adds ISO-scaled
+-/// noise coring so high-ISO dark grain never creates false peaks, combines
+-/// fine (stride 1) and medium (stride 2) bands to form a wide smooth funnel
+-/// even from heavy defocus, and normalizes by local mean luminance so AE steps
+-/// do not skew the focus curve.
++/// noise coring so high-ISO dark grain never creates false peaks, attenuates
++/// hard-clipped specular highlights so out-of-focus bokeh circles cannot pull
++/// CDAF off the real subject, combines fine (stride 1) and medium (stride 2)
++/// bands to form a wide smooth funnel even from heavy defocus, and normalizes
++/// by local mean luminance so AE steps do not skew the focus curve.
+ pub fn focus_score(bgra: &[u8], width: usize, height: usize, x: f32, y: f32, iso: f32) -> f32 {
++    let mut scratch = AfScratch::default();
++    focus_score_with_scratch(&mut scratch, bgra, width, height, x, y, iso, false)
++}
++
++/// Allocation-free variant of [`focus_score`] that reuses `scratch` and
++/// optionally narrows the ROI (`tight = true`) when tracking a tapped subject
++/// so background edges behind a small target do not hijack focus.
++#[allow(clippy::too_many_arguments)]
++pub fn focus_score_with_scratch(
++    scratch: &mut AfScratch,
++    bgra: &[u8],
++    width: usize,
++    height: usize,
++    x: f32,
++    y: f32,
++    iso: f32,
++    tight: bool,
++) -> f32 {
+     if width < 8 || height < 8 || bgra.len() < width.saturating_mul(height).saturating_mul(4) {
+         return 0.0;
+     }
+-    let half = (width.min(height) / 10).clamp(4, 120);
++    let div = if tight { 14 } else { 10 };
++    let half = (width.min(height) / div).clamp(4, 120);
+     let roi_w = (2 * half).min(width);
+     let roi_h = (2 * half).min(height);
+     if roi_w < 6 || roi_h < 6 {
+@@ -1779,20 +1832,25 @@ pub fn focus_score(bgra: &[u8], width: usize, height: usize, x: f32, y: f32, iso
+     let left = cx.saturating_sub(roi_w / 2).min(width - roi_w);
+     let top = cy.saturating_sub(roi_h / 2).min(height - roi_h);
+ 
+-    // Extract luma into a compact L1-resident scratch buffer and apply a
+-    // separable [1, 2, 1] / 4 binomial filter to kill Nyquist pixel noise.
++    // Extract luma into compact L1-resident scratch buffers and mark hard-clipped
++    // specular highlight pixels (>= 250) so out-of-focus bokeh edges are damped.
+     let len = roi_w * roi_h;
+-    let mut tmp = vec![0.0f32; len];
+-    let mut smooth = vec![0.0f32; len];
++    scratch.tmp.resize(len, 0.0);
++    scratch.smooth.resize(len, 0.0);
++    scratch.clipped.resize(len, 0);
++    let tmp = &mut scratch.tmp[..len];
++    let smooth = &mut scratch.smooth[..len];
++    let clipped = &mut scratch.clipped[..len];
+     for ry in 0..roi_h {
+         let src_row = (top + ry) * width * 4 + left * 4;
+         let dst_row = ry * roi_w;
+         for rx in 0..roi_w {
+             let off = src_row + rx * 4;
+-            let b = bgra[off] as f32;
+-            let g = bgra[off + 1] as f32;
+-            let r = bgra[off + 2] as f32;
+-            smooth[dst_row + rx] = 0.25 * r + 0.50 * g + 0.25 * b;
++            let b = bgra[off];
++            let g = bgra[off + 1];
++            let r = bgra[off + 2];
++            smooth[dst_row + rx] = 0.25 * r as f32 + 0.50 * g as f32 + 0.25 * b as f32;
++            clipped[dst_row + rx] = u8::from(r >= 250 || g >= 250 || b >= 250);
+         }
+     }
+     // Horizontal 1-2-1.
+@@ -1843,7 +1901,25 @@ pub fn focus_score(bgra: &[u8], width: usize, height: usize, x: f32, y: f32, iso
+         let rp2 = (ry + 2) * roi_w;
+         for rx in 2..roi_w - 2 {
+             let wx = 1.0 - 0.65 * ((rx as f32 - mid_x) * inv_hx).abs();
+-            let w = (wx * wy) as f64;
++            let base_w = (wx * wy) as f64;
++            let lum = smooth[rc + rx];
++            let adj_clipped = clipped[rc + rx - 1] != 0
++                || clipped[rc + rx + 1] != 0
++                || clipped[rm1 + rx] != 0
++                || clipped[rp1 + rx] != 0
++                || clipped[rm1 + rx - 1] != 0
++                || clipped[rm1 + rx + 1] != 0
++                || clipped[rp1 + rx - 1] != 0
++                || clipped[rp1 + rx + 1] != 0;
++            let specular_rim = clipped[rc + rx] != 0 || (lum >= 115.0 && adj_clipped);
++            let edge_w = if clipped[rc + rx] != 0 {
++                base_w * 0.05
++            } else if specular_rim {
++                base_w * 0.08
++            } else {
++                base_w
++            };
++
+             let fx = smooth[rc + rx + 1] - smooth[rc + rx - 1];
+             let fy = smooth[rp1 + rx] - smooth[rm1 + rx];
+             let f_mag = (fx * fx + fy * fy).sqrt();
+@@ -1854,12 +1930,14 @@ pub fn focus_score(bgra: &[u8], width: usize, height: usize, x: f32, y: f32, iso
+             let m_mag = (mx * mx + my * my).sqrt();
+             let m_cored = (m_mag - med_floor).max(0.0);
+ 
+-            energy += w * (f_cored * f_cored + 0.35 * m_cored * m_cored) as f64;
+-            luma_sum += w * smooth[rc + rx] as f64;
+-            w_sum += w;
++            // Attenuate clipped highlight energy only; keep full `base_w` in
++            // luminance normalization so clipped blobs never shrink `mean^2`.
++            energy += edge_w * (f_cored * f_cored + 0.35 * m_cored * m_cored) as f64;
++            luma_sum += base_w * lum as f64;
++            w_sum += base_w;
+         }
+     }
+-    if w_sum <= 0.0 {
++    if w_sum <= 1e-6 {
+         return 0.0;
+     }
+     let mean = (luma_sum / w_sum) as f32;
+@@ -1867,6 +1945,516 @@ pub fn focus_score(bgra: &[u8], width: usize, height: usize, x: f32, y: f32, iso
+     (energy * 1000.0 / norm) as f32
+ }
+ 
++const TRACK_N: usize = 16;
++const TRACK_LEN: usize = TRACK_N * TRACK_N;
++const TRACK_RADIUS: usize = 12;
++const TRACK_GRID: usize = TRACK_N + 2 * TRACK_RADIUS;
++const TRACK_MIN_STD: f32 = 4.0;
++const TRACK_LOCK_MIN: f32 = 0.45;
++const TRACK_ADAPT_MIN: f32 = 0.78;
++const TRACK_MAX_LOST: u32 = 10;
++
++/// Outcome of one [`SubjectTracker::update`] step.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum TrackUpdate {
++    /// Subject is cleanly tracked at normalized preview coordinates `(x, y)`.
++    Tracked {
++        x: f32,
++        y: f32,
++        /// True once the tracked subject has moved >14% away from where AF last locked.
++        moved_far: bool,
++    },
++    /// Subject correlation dropped temporarily (brief occlusion or motion blur);
++    /// hold the last known `(x, y)` before releasing.
++    Occluded,
++    /// Subject left the frame or remained occluded past the grace window;
++    /// tracker has been deactivated.
++    Lost,
++}
++
++/// Zero-allocation 2D spatial subject tracker using coarse-to-fine 16x16
++/// zero-mean normalized cross-correlation (ZNCC) with sub-pixel parabolic
++/// refinement and anchor-blended template adaptation (zero background drift).
++pub struct SubjectTracker {
++    active: bool,
++    pending_lock: bool,
++    x: f32,
++    y: f32,
++    last_af_x: f32,
++    last_af_y: f32,
++    anchor: [f32; TRACK_LEN],
++    live: [f32; TRACK_LEN],
++    eff: [f32; TRACK_LEN],
++    lost_frames: u32,
++    last_corr: f32,
++}
++
++impl Default for SubjectTracker {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl SubjectTracker {
++    pub fn new() -> Self {
++        Self {
++            active: false,
++            pending_lock: false,
++            x: 0.5,
++            y: 0.5,
++            last_af_x: 0.5,
++            last_af_y: 0.5,
++            anchor: [0.0; TRACK_LEN],
++            live: [0.0; TRACK_LEN],
++            eff: [0.0; TRACK_LEN],
++            lost_frames: 0,
++            last_corr: 0.0,
++        }
++    }
++
++    pub fn reset(&mut self) {
++        self.active = false;
++        self.pending_lock = false;
++        self.lost_frames = 0;
++        self.last_corr = 0.0;
++    }
++
++    /// Marks that the user tapped `(x, y)` and the sharp template should be
++    /// captured as soon as tap-AF finishes locking.
++    pub fn arm_pending(&mut self, x: f32, y: f32) {
++        self.active = false;
++        self.pending_lock = true;
++        self.x = x.clamp(0.06, 0.94);
++        self.y = y.clamp(0.06, 0.94);
++        self.last_af_x = self.x;
++        self.last_af_y = self.y;
++        self.lost_frames = 0;
++        self.last_corr = 0.0;
++    }
++
++    pub fn is_active(&self) -> bool {
++        self.active
++    }
++
++    pub fn is_pending(&self) -> bool {
++        self.pending_lock
++    }
++
++    pub fn is_occluded(&self) -> bool {
++        self.active && self.lost_frames > 0
++    }
++
++    pub fn position(&self) -> (f32, f32) {
++        (self.x, self.y)
++    }
++
++    pub fn correlation(&self) -> f32 {
++        self.last_corr
++    }
++
++    /// Captures the sharp anchor template at `(x, y)` (returning `false` if the
++    /// tapped region lacks texture, e.g. a blank wall, so tap-hold fallback is
++    /// used instead of chasing sensor noise).
++    pub fn lock_sharp(&mut self, bgra: &[u8], width: usize, height: usize, x: f32, y: f32) -> bool {
++        self.pending_lock = false;
++        let x = if x.is_finite() {
++            x.clamp(0.06, 0.94)
++        } else {
++            0.5
++        };
++        let y = if y.is_finite() {
++            y.clamp(0.06, 0.94)
++        } else {
++            0.5
++        };
++        let patch_px = track_patch_px(width, height);
++        let mut patch = [0.0f32; TRACK_LEN];
++        if !sample_unit_patch(
++            bgra,
++            width,
++            height,
++            x * width as f32,
++            y * height as f32,
++            patch_px,
++            &mut patch,
++        ) {
++            self.active = false;
++            return false;
++        }
++        self.active = true;
++        self.x = x;
++        self.y = y;
++        self.last_af_x = x;
++        self.last_af_y = y;
++        self.anchor = patch;
++        self.live = patch;
++        self.eff = patch;
++        self.lost_frames = 0;
++        self.last_corr = 1.0;
++        true
++    }
++
++    /// Refreshes the anchor template right after a tracking-driven AF sweep
++    /// locks in sharp focus so scale/depth changes stay tightly tracked.
++    pub fn on_af_locked(&mut self, bgra: &[u8], width: usize, height: usize, x: f32, y: f32) {
++        if !self.active {
++            return;
++        }
++        let patch_px = track_patch_px(width, height);
++        let mut patch = [0.0f32; TRACK_LEN];
++        if sample_unit_patch(
++            bgra,
++            width,
++            height,
++            x * width as f32,
++            y * height as f32,
++            patch_px,
++            &mut patch,
++        ) {
++            // Only refresh anchor if the new sharp patch still agrees with
++            // the tracked object (prevents hijacking if occluded during sweep).
++            if dot_patch(&self.eff, &patch) >= TRACK_LOCK_MIN {
++                self.anchor = patch;
++                self.live = patch;
++                self.eff = patch;
++            }
++        }
++        self.last_af_x = self.x;
++        self.last_af_y = self.y;
++    }
++
++    /// Rotates tracked coordinates and 16x16 templates by `steps_cw` 90-degree
++    /// clockwise turns when the preview rotates.
++    pub fn turn(&mut self, steps_cw: u32) {
++        let steps = steps_cw % 4;
++        if steps == 0 {
++            return;
++        }
++        for _ in 0..steps {
++            (self.x, self.y) = (1.0 - self.y, self.x);
++            (self.last_af_x, self.last_af_y) = (1.0 - self.last_af_y, self.last_af_x);
++            rotate_patch_cw(&mut self.anchor);
++            rotate_patch_cw(&mut self.live);
++            rotate_patch_cw(&mut self.eff);
++        }
++    }
++
++    /// Tracks the locked subject across one preview frame using a 3-stage
++    /// coarse-to-fine ZNCC search (~0.1 ms, zero heap allocations).
++    pub fn update(
++        &mut self,
++        bgra: &[u8],
++        width: usize,
++        height: usize,
++        focusing: bool,
++    ) -> TrackUpdate {
++        if !self.active
++            || width < 32
++            || height < 32
++            || bgra.len() < width.saturating_mul(height).saturating_mul(4)
++        {
++            self.active = false;
++            return TrackUpdate::Lost;
++        }
++        let patch_px = track_patch_px(width, height);
++        let cell = patch_px / TRACK_N as f32;
++        let cx_px = self.x * width as f32;
++        let cy_px = self.y * height as f32;
++        let origin_x = cx_px - (TRACK_GRID as f32 * 0.5) * cell;
++        let origin_y = cy_px - (TRACK_GRID as f32 * 0.5) * cell;
++
++        // Sample the 40x40 downsampled search grid once into L1-resident stack memory.
++        let mut grid = [0.0f32; TRACK_GRID * TRACK_GRID];
++        let wf = (width - 1) as f32;
++        let hf = (height - 1) as f32;
++        for gy in 0..TRACK_GRID {
++            let py0 = (origin_y + (gy as f32 + 0.25) * cell).clamp(0.0, hf) as usize;
++            let py1 = (origin_y + (gy as f32 + 0.75) * cell).clamp(0.0, hf) as usize;
++            let row0 = py0 * width * 4;
++            let row1 = py1 * width * 4;
++            let dst = gy * TRACK_GRID;
++            for gx in 0..TRACK_GRID {
++                let px0 = (origin_x + (gx as f32 + 0.25) * cell).clamp(0.0, wf) as usize;
++                let px1 = (origin_x + (gx as f32 + 0.75) * cell).clamp(0.0, wf) as usize;
++                let l00 = bgra_luma(bgra, row0 + px0 * 4);
++                let l10 = bgra_luma(bgra, row0 + px1 * 4);
++                let l01 = bgra_luma(bgra, row1 + px0 * 4);
++                let l11 = bgra_luma(bgra, row1 + px1 * 4);
++                grid[dst + gx] = 0.25 * (l00 + l10 + l01 + l11);
++            }
++        }
++
++        let half_p = 0.5 * patch_px;
++        let in_bounds = |ox: usize, oy: usize| -> bool {
++            let cand_cx = origin_x + (ox as f32 + TRACK_N as f32 * 0.5) * cell;
++            let cand_cy = origin_y + (oy as f32 + TRACK_N as f32 * 0.5) * cell;
++            cand_cx >= half_p
++                && cand_cx <= width as f32 - half_p
++                && cand_cy >= half_p
++                && cand_cy <= height as f32 - half_p
++        };
++
++        let max_off = 2 * TRACK_RADIUS;
++        // Stage 1: coarse search (stride 2 across +-12 cells => +-9% of frame).
++        let mut best_ox = TRACK_RADIUS;
++        let mut best_oy = TRACK_RADIUS;
++        let mut best_corr = -2.0f32;
++        for oy in (0..=max_off).step_by(2) {
++            for ox in (0..=max_off).step_by(2) {
++                if !in_bounds(ox, oy) {
++                    continue;
++                }
++                let c = zncc_in_grid(&self.eff, &grid, ox, oy);
++                if c > best_corr {
++                    best_corr = c;
++                    best_ox = ox;
++                    best_oy = oy;
++                }
++            }
++        }
++        // Stage 2: unit-cell refinement (+-2 cells around coarse winner).
++        let oy_lo = best_oy.saturating_sub(2);
++        let oy_hi = (best_oy + 2).min(max_off);
++        let ox_lo = best_ox.saturating_sub(2);
++        let ox_hi = (best_ox + 2).min(max_off);
++        for oy in oy_lo..=oy_hi {
++            for ox in ox_lo..=ox_hi {
++                if !in_bounds(ox, oy) {
++                    continue;
++                }
++                let c = zncc_in_grid(&self.eff, &grid, ox, oy);
++                if c > best_corr {
++                    best_corr = c;
++                    best_ox = ox;
++                    best_oy = oy;
++                }
++            }
++        }
++
++        // Stage 3: half-cell sub-pixel refinement (3x3) + 2D parabolic peak fit.
++        let base_cx = origin_x + (best_ox as f32 + TRACK_N as f32 * 0.5) * cell;
++        let base_cy = origin_y + (best_oy as f32 + TRACK_N as f32 * 0.5) * cell;
++        let mut sub = [-2.0f32; 9];
++        let mut best_sub_dx = 0.0f32;
++        let mut best_sub_dy = 0.0f32;
++        let mut best_patch = [0.0f32; TRACK_LEN];
++        let mut have_best_patch = false;
++        let mut tmp_patch = [0.0f32; TRACK_LEN];
++        let mut refined_corr = best_corr;
++        for (iy, dy) in [-0.5f32, 0.0, 0.5].into_iter().enumerate() {
++            for (ix, dx) in [-0.5f32, 0.0, 0.5].into_iter().enumerate() {
++                if sample_unit_patch(
++                    bgra,
++                    width,
++                    height,
++                    base_cx + dx * cell,
++                    base_cy + dy * cell,
++                    patch_px,
++                    &mut tmp_patch,
++                ) {
++                    let c = dot_patch(&self.eff, &tmp_patch);
++                    sub[iy * 3 + ix] = c;
++                    if c >= refined_corr || !have_best_patch {
++                        refined_corr = c;
++                        best_sub_dx = dx;
++                        best_sub_dy = dy;
++                        best_patch = tmp_patch;
++                        have_best_patch = true;
++                    }
++                }
++            }
++        }
++        // Parabolic sub-step refinement when the center of the 3x3 is the peak.
++        let mut fine_dx = best_sub_dx;
++        let mut fine_dy = best_sub_dy;
++        if best_sub_dx == 0.0 && best_sub_dy == 0.0 {
++            let c = sub[4];
++            let (l, r) = (sub[3], sub[5]);
++            let (u, d) = (sub[1], sub[7]);
++            let denom_x = l - 2.0 * c + r;
++            if l > -1.0 && r > -1.0 && denom_x < -1e-5 {
++                fine_dx = (0.5 * (l - r) / denom_x).clamp(-0.5, 0.5) * 0.5;
++            }
++            let denom_y = u - 2.0 * c + d;
++            if u > -1.0 && d > -1.0 && denom_y < -1e-5 {
++                fine_dy = (0.5 * (u - d) / denom_y).clamp(-0.5, 0.5) * 0.5;
++            }
++        }
++
++        self.last_corr = refined_corr;
++        // During an active focus sweep the subject briefly blurs, so relax the
++        // occlusion floor slightly while the lens is moving.
++        let lock_floor = if focusing {
++            TRACK_LOCK_MIN * 0.80
++        } else {
++            TRACK_LOCK_MIN
++        };
++        if refined_corr < lock_floor || !have_best_patch {
++            self.lost_frames += 1;
++            if self.lost_frames >= TRACK_MAX_LOST {
++                self.active = false;
++                return TrackUpdate::Lost;
++            }
++            return TrackUpdate::Occluded;
++        }
++
++        self.lost_frames = 0;
++        let new_x = ((base_cx + fine_dx * cell) / width as f32).clamp(0.06, 0.94);
++        let new_y = ((base_cy + fine_dy * cell) / height as f32).clamp(0.06, 0.94);
++        let step_dist = (new_x - self.x).hypot(new_y - self.y);
++        // Responsive EMA: follow fast motion quickly while damping micro-jitter.
++        let alpha = if step_dist > 0.025 { 0.80 } else { 0.60 };
++        self.x = (self.x + (new_x - self.x) * alpha).clamp(0.06, 0.94);
++        self.y = (self.y + (new_y - self.y) * alpha).clamp(0.06, 0.94);
++
++        // Anchor-blended live adaptation: only update when crisp, unlocked from
++        // sweep, and strongly correlated, keeping 35% original sharp anchor so
++        // the template never drifts onto background textures.
++        if !focusing && refined_corr >= TRACK_ADAPT_MIN && step_dist < 0.05 {
++            for i in 0..TRACK_LEN {
++                self.live[i] = 0.88 * self.live[i] + 0.12 * best_patch[i];
++                self.eff[i] = 0.65 * self.live[i] + 0.35 * self.anchor[i];
++            }
++            renormalize_patch(&mut self.live);
++            renormalize_patch(&mut self.eff);
++        }
++
++        let moved_far = (self.x - self.last_af_x).hypot(self.y - self.last_af_y) > 0.14;
++        TrackUpdate::Tracked {
++            x: self.x,
++            y: self.y,
++            moved_far,
++        }
++    }
++}
++
++#[inline]
++fn bgra_luma(bgra: &[u8], off: usize) -> f32 {
++    0.25 * bgra[off + 2] as f32 + 0.50 * bgra[off + 1] as f32 + 0.25 * bgra[off] as f32
++}
++
++#[inline]
++fn track_patch_px(width: usize, height: usize) -> f32 {
++    let min_dim = width.min(height) as f32;
++    (min_dim * 0.12).clamp(24.0, 128.0).min(min_dim * 0.45)
++}
++
++#[inline]
++fn dot_patch(a: &[f32; TRACK_LEN], b: &[f32; TRACK_LEN]) -> f32 {
++    let mut s = 0.0f32;
++    for i in 0..TRACK_LEN {
++        s += a[i] * b[i];
++    }
++    s
++}
++
++fn renormalize_patch(p: &mut [f32; TRACK_LEN]) {
++    let mean = p.iter().sum::<f32>() / TRACK_LEN as f32;
++    let mut ss = 0.0f32;
++    for v in p.iter_mut() {
++        *v -= mean;
++        ss += *v * *v;
++    }
++    let norm = ss.sqrt();
++    if norm > 1e-6 {
++        let inv = 1.0 / norm;
++        for v in p.iter_mut() {
++            *v *= inv;
++        }
++    }
++}
++
++fn rotate_patch_cw(p: &mut [f32; TRACK_LEN]) {
++    let old = *p;
++    for y in 0..TRACK_N {
++        for x in 0..TRACK_N {
++            p[x * TRACK_N + (TRACK_N - 1 - y)] = old[y * TRACK_N + x];
++        }
++    }
++}
++
++fn sample_unit_patch(
++    bgra: &[u8],
++    width: usize,
++    height: usize,
++    cx_px: f32,
++    cy_px: f32,
++    patch_px: f32,
++    out: &mut [f32; TRACK_LEN],
++) -> bool {
++    let half = 0.5 * patch_px;
++    let x0 = cx_px - half;
++    let y0 = cy_px - half;
++    if x0 < 0.0 || y0 < 0.0 || x0 + patch_px > width as f32 || y0 + patch_px > height as f32 {
++        return false;
++    }
++    let cell = patch_px / TRACK_N as f32;
++    let wf = (width - 1) as f32;
++    let hf = (height - 1) as f32;
++    let mut sum = 0.0f32;
++    for gy in 0..TRACK_N {
++        let py0 = (y0 + (gy as f32 + 0.25) * cell).clamp(0.0, hf) as usize;
++        let py1 = (y0 + (gy as f32 + 0.75) * cell).clamp(0.0, hf) as usize;
++        let row0 = py0 * width * 4;
++        let row1 = py1 * width * 4;
++        let dst = gy * TRACK_N;
++        for gx in 0..TRACK_N {
++            let px0 = (x0 + (gx as f32 + 0.25) * cell).clamp(0.0, wf) as usize;
++            let px1 = (x0 + (gx as f32 + 0.75) * cell).clamp(0.0, wf) as usize;
++            let v = 0.25
++                * (bgra_luma(bgra, row0 + px0 * 4)
++                    + bgra_luma(bgra, row0 + px1 * 4)
++                    + bgra_luma(bgra, row1 + px0 * 4)
++                    + bgra_luma(bgra, row1 + px1 * 4));
++            out[dst + gx] = v;
++            sum += v;
++        }
++    }
++    let mean = sum / TRACK_LEN as f32;
++    let mut ss = 0.0f32;
++    for v in out.iter_mut() {
++        *v -= mean;
++        ss += *v * *v;
++    }
++    let std = (ss / TRACK_LEN as f32).sqrt();
++    if std < TRACK_MIN_STD {
++        return false;
++    }
++    let inv = 1.0 / ss.sqrt();
++    for v in out.iter_mut() {
++        *v *= inv;
++    }
++    true
++}
++
++#[inline]
++fn zncc_in_grid(
++    template: &[f32; TRACK_LEN],
++    grid: &[f32; TRACK_GRID * TRACK_GRID],
++    ox: usize,
++    oy: usize,
++) -> f32 {
++    let mut sum = 0.0f32;
++    let mut sum_sq = 0.0f32;
++    let mut dot = 0.0f32;
++    for gy in 0..TRACK_N {
++        let g_row = (oy + gy) * TRACK_GRID + ox;
++        let t_row = gy * TRACK_N;
++        for gx in 0..TRACK_N {
++            let v = grid[g_row + gx];
++            sum += v;
++            sum_sq += v * v;
++            dot += template[t_row + gx] * v;
++        }
++    }
++    // Because `template` is already zero-mean unit-L2, sum(t_i * (v_i - mean)) == sum(t_i * v_i).
++    let var = sum_sq - (sum * sum) / TRACK_LEN as f32;
++    if var < TRACK_MIN_STD * TRACK_MIN_STD * TRACK_LEN as f32 {
++        return -1.0;
++    }
++    dot / var.sqrt()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::path::PathBuf;
+@@ -2153,6 +2741,171 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn focus_score_damps_clipped_bokeh_and_preserves_text_on_white() {
++        let (w, h) = (200usize, 200usize);
++        // 1. Out-of-focus clipped white bokeh circle (radius 18) on dark background
++        // vs a sharp unclipped textured subject on the same dark background.
++        let mut bokeh = vec![255u8; w * h * 4];
++        let mut textured = vec![255u8; w * h * 4];
++        for y in 0..h {
++            for x in 0..w {
++                let off = (y * w + x) * 4;
++                let dx = x as f32 - 100.0;
++                let dy = y as f32 - 100.0;
++                let r = dx.hypot(dy);
++                let bv = if r < 16.0 {
++                    255u8
++                } else if r < 20.0 {
++                    (255.0 - (r - 16.0) * 53.0).clamp(40.0, 255.0) as u8
++                } else {
++                    40u8
++                };
++                bokeh[off] = bv;
++                bokeh[off + 1] = bv;
++                bokeh[off + 2] = bv;
++
++                let tv = if ((x / 4) + (y / 4)) % 2 == 0 {
++                    185u8
++                } else {
++                    55u8
++                };
++                textured[off] = tv;
++                textured[off + 1] = tv;
++                textured[off + 2] = tv;
++            }
++        }
++        let sc_bokeh = super::focus_score(&bokeh, w, h, 0.5, 0.5, 1.0);
++        let sc_tex = super::focus_score(&textured, w, h, 0.5, 0.5, 1.0);
++        assert!(
++            sc_tex > sc_bokeh * 3.0,
++            "sharp unclipped texture ({sc_tex}) must strongly beat clipped bokeh ({sc_bokeh})"
++        );
++
++        // 2. Sharp dark stripes (text) on clipped white (255) screen must still beat blurred stripes.
++        let mut text_sharp = vec![255u8; w * h * 4];
++        let mut text_blur = vec![255u8; w * h * 4];
++        for y in 0..h {
++            for x in 0..w {
++                let off = (y * w + x) * 4;
++                let sv = if (x % 16) < 4 { 20u8 } else { 255u8 };
++                text_sharp[off] = sv;
++                text_sharp[off + 1] = sv;
++                text_sharp[off + 2] = sv;
++
++                let phase = (x % 16) as f32;
++                let t = ((phase - 2.0).abs() / 6.0).clamp(0.0, 1.0);
++                let lv = (70.0 + 185.0 * t) as u8;
++                text_blur[off] = lv;
++                text_blur[off + 1] = lv;
++                text_blur[off + 2] = lv;
++            }
++        }
++        let sc_ts = super::focus_score(&text_sharp, w, h, 0.5, 0.5, 1.0);
++        let sc_tb = super::focus_score(&text_blur, w, h, 0.5, 0.5, 1.0);
++        assert!(
++            sc_ts > sc_tb * 2.0,
++            "sharp black-on-white text ({sc_ts}) must beat blurred text ({sc_tb})"
++        );
++    }
++
++    #[test]
++    fn signature_diff_at_focuses_on_target_region() {
++        let n = super::ZONES_X * super::ZONES_Y;
++        let base = [1.0f32; super::ZONES_X * super::ZONES_Y];
++        let mut edge_change = base;
++        // Perturb only the top-left corner (0..2, 0..2).
++        for zy in 0..2 {
++            for zx in 0..2 {
++                edge_change[zy * super::ZONES_X + zx] = 2.5;
++            }
++        }
++        assert_eq!(base.len(), n);
++        let diff_at_target = super::signature_diff_at(&base, &edge_change, 0.08, 0.08);
++        let diff_at_far = super::signature_diff_at(&base, &edge_change, 0.85, 0.85);
++        assert!(
++            diff_at_target > diff_at_far * 3.0,
++            "change at target ({diff_at_target}) must outweigh distant background ({diff_at_far})"
++        );
++    }
++
++    #[test]
++    fn subject_tracker_follows_moving_object_and_releases_on_occlusion() {
++        let (w, h) = (320usize, 240usize);
++        let render = |ox: f32, oy: f32, gain: f32, occluded: bool| -> Vec<u8> {
++            let mut bgra = vec![255u8; w * h * 4];
++            let cx = ox * w as f32;
++            let cy = oy * h as f32;
++            for y in 0..h {
++                for x in 0..w {
++                    let off = (y * w + x) * 4;
++                    let mut v = 80.0f32;
++                    if !occluded {
++                        let dx = x as f32 - cx;
++                        let dy = y as f32 - cy;
++                        if dx.abs() <= 18.0 && dy.abs() <= 18.0 {
++                            // High-contrast asymmetric target block (distinct corners).
++                            v = if dx < 0.0 && dy < 0.0 {
++                                210.0
++                            } else if dx >= 0.0 && dy >= 0.0 {
++                                160.0
++                            } else if dx < 0.0 {
++                                35.0
++                            } else {
++                                115.0
++                            };
++                        }
++                    }
++                    let u = (v * gain).clamp(0.0, 255.0) as u8;
++                    bgra[off] = u;
++                    bgra[off + 1] = u;
++                    bgra[off + 2] = u;
++                }
++            }
++            bgra
++        };
++
++        // 1. Blank wall must refuse to lock (avoids chasing noise).
++        let blank = render(0.5, 0.5, 1.0, true);
++        let mut tracker = super::SubjectTracker::new();
++        assert!(!tracker.lock_sharp(&blank, w, h, 0.5, 0.5));
++
++        // 2. Lock on textured object at (0.35, 0.40), then move smoothly across
++        // frame while changing brightness (AE invariance via ZNCC).
++        let f0 = render(0.35, 0.40, 1.0, false);
++        assert!(tracker.lock_sharp(&f0, w, h, 0.35, 0.40));
++        let mut pos = (0.35f32, 0.40f32);
++        for step in 1..=8 {
++            let tx = 0.35 + step as f32 * 0.04;
++            let ty = 0.40 + step as f32 * 0.025;
++            let frame = render(tx, ty, 0.75 + 0.06 * step as f32, false);
++            match tracker.update(&frame, w, h, false) {
++                super::TrackUpdate::Tracked { x, y, .. } => pos = (x, y),
++                other => panic!("expected Tracked at step {step}, got {other:?}"),
++            }
++        }
++        let target = (0.35 + 8.0 * 0.04, 0.40 + 8.0 * 0.025);
++        assert!(
++            (pos.0 - target.0).abs() < 0.03 && (pos.1 - target.1).abs() < 0.03,
++            "tracker drifted: got {pos:?}, expected ~{target:?}"
++        );
++
++        // 3. Prolonged occlusion must first hold (Occluded) and then release (Lost).
++        let mut saw_occluded = false;
++        let mut saw_lost = false;
++        for _ in 0..15 {
++            match tracker.update(&blank, w, h, false) {
++                super::TrackUpdate::Occluded => saw_occluded = true,
++                super::TrackUpdate::Lost => {
++                    saw_lost = true;
++                    break;
++                }
++                super::TrackUpdate::Tracked { .. } => {}
++            }
++        }
++        assert!(saw_occluded && saw_lost && !tracker.is_active());
++    }
++
+     #[test]
+     fn awb_resists_small_bright_cool_screen_in_warm_room() {
+         let tuned = Colour {
+diff --git a/services/camera/braun/src/session.rs b/services/camera/braun/src/session.rs
+index e42ecaa..016c943 100644
+--- a/services/camera/braun/src/session.rs
++++ b/services/camera/braun/src/session.rs
+@@ -32,20 +32,23 @@ const SETTLE: usize = 3;
+ const AE_EVERY: usize = 3;
+ /// Emit live telemetry every N frames (and immediately on control changes).
+ const TELEMETRY_EVERY: usize = 6;
+-/// Continuous AF: check scene stability every N frames, requiring 2 consecutive
+-/// triggers so dim-room noise never causes focus hunting.
+-const CAF_CHECK_EVERY: u64 = 5;
+-const CAF_COOLDOWN_AUTO: Duration = Duration::from_millis(1000);
+-const CAF_COOLDOWN_CONTINUOUS: Duration = Duration::from_millis(650);
++/// Continuous AF: check scene stability every N frames (10 Hz at 30 fps),
++/// requiring 2 consecutive triggers for subtle shifts (or 1 for abrupt defocus)
++/// so dim-room noise never causes focus hunting.
++const CAF_CHECK_EVERY: u64 = 3;
++/// 2D subject tracking update cadence (15 Hz at 30 fps).
++const TRACK_EVERY: u64 = 2;
++const CAF_COOLDOWN_AUTO: Duration = Duration::from_millis(600);
++const CAF_COOLDOWN_CONTINUOUS: Duration = Duration::from_millis(350);
+ const CAF_TAP_HOLD: Duration = Duration::from_secs(2);
+-/// Coarse focus sweep covers the lens travel in ~16 steps (fine refines at 1/4
+-/// coarse step, then finishes with parabolic 3-point sub-step interpolation).
+-const COARSE_STEPS: u32 = 16;
++/// Coarse focus sweep covers calibrated lens travel in ~12 steps (fine refines
++/// at 1/4 coarse step and finishes with parabolic 3-point interpolation).
++const COARSE_STEPS: u32 = 12;
+ const FINE_DIV: u32 = 4;
+-const HILL_STEPS: u32 = 28;
++const HILL_STEPS: u32 = 24;
+ /// Maximum frames an AF search holds while auto exposure makes an initial big
+ /// jump. The focus metric is luminance-normalized, so a short hold is enough.
+-const SWEEP_HOLD: usize = 6;
++const SWEEP_HOLD: usize = 3;
+ /// Preview slots: one being written, one with the client, one spare.
+ const SLOTS: usize = 3;
+ 
+@@ -416,11 +419,12 @@ fn lens_position_round_trip_and_modes() {
+ }
+ 
+ /// Adaptive VCM settle frames: 0 when already at target, 2 for a large jump
+-/// across > 33% of lens travel (lets mechanical ringing damp), 1 otherwise.
++/// across > 50% of lens travel (lets mechanical ringing damp), 1 otherwise
++/// (closed-loop Hall VCMs such as AK7374/AK7375 settle in ~7 ms << 33 ms frame).
+ fn settle_frames(from: u32, to: u32, span: u32) -> usize {
+     if from == to {
+         0
+-    } else if from.abs_diff(to).saturating_mul(3) > span.max(1) {
++    } else if from.abs_diff(to).saturating_mul(2) > span.max(1) {
+         2
+     } else {
+         1
+@@ -468,20 +472,33 @@ fn sweep_grid(lo: u32, hi: u32, step: u32, current: u32) -> Vec<u32> {
+     pts
+ }
+ 
++#[inline]
++fn step_in_dir(pos: u32, dir: i32, step: u32, lo: u32, hi: u32) -> u32 {
++    if dir >= 0 {
++        pos.saturating_add(step).min(hi)
++    } else {
++        pos.saturating_sub(step).max(lo)
++    }
++}
++
+ enum AfPhase {
+-    /// Local 3-point probe around current lens position (CAF / quick refocus).
++    /// Directional local probe around current lens position (CAF / tap / quick
++    /// open refocus): probes `first_dir` first and climbs immediately if uphill
++    /// so the lens never breathes backwards into blur.
+     HillProbe {
+         center: u32,
+         center_score: Option<f32>,
+-        plus_pos: u32,
+-        plus_score: Option<f32>,
+-        minus_pos: u32,
++        first_dir: i32,
++        first_pos: u32,
++        first_score: Option<f32>,
++        second_pos: u32,
+         step: u32,
+     },
+-    /// Monotonic hill-climb along `dir` (+1 or -1) with gentle step acceleration.
++    /// Monotonic hill-climb along `dir` (+1 or -1) with smooth step acceleration.
+     HillClimb {
+         dir: i32,
+         step: u32,
++        start_score: f32,
+         best_pos: u32,
+         best_score: f32,
+         falling: usize,
+@@ -512,6 +529,10 @@ enum AfAction {
+ struct Sweep {
+     x: f32,
+     y: f32,
++    /// Lens position when this sweep started (used to remember last AF direction).
++    start_pos: u32,
++    /// Whether to use a tighter focus ROI around a tapped/tracked subject.
++    tight_roi: bool,
+     /// Position currently being measured (or moved to).
+     target: u32,
+     /// Frames to skip before the next measurement.
+@@ -534,6 +555,17 @@ impl Sweep {
+         (self.x, self.y) = turn_point(self.x, self.y, from, to, mirror);
+     }
+ 
++    /// Net travel direction (`+1` toward macro, `-1` toward infinity) once locked.
++    fn direction(&self, final_pos: u32) -> Option<i32> {
++        if final_pos > self.start_pos.saturating_add(16) {
++            Some(1)
++        } else if self.start_pos > final_pos.saturating_add(16) {
++            Some(-1)
++        } else {
++            None
++        }
++    }
++
+     fn steps_for(lens: &Lens) -> (u32, u32, u32) {
+         let span = lens.travel.end().saturating_sub(*lens.travel.start());
+         let coarse_step = (span / COARSE_STEPS).max(1);
+@@ -543,6 +575,7 @@ impl Sweep {
+     }
+ 
+     /// Full smart coarse-to-fine search starting from the rail nearest `current`.
++    #[cfg(test)]
+     fn coarse(x: f32, y: f32, current: u32, lens: &Lens) -> Self {
+         let (coarse_step, fine_step, _) = Self::steps_for(lens);
+         let positions = sweep_grid(
+@@ -555,6 +588,8 @@ impl Sweep {
+         Self {
+             x,
+             y,
++            start_pos: current,
++            tight_roi: false,
+             target: first,
+             wait: 0,
+             held: 0,
+@@ -574,18 +609,34 @@ impl Sweep {
+         }
+     }
+ 
+-    /// Local hill-climbing refocus around `current` (fast, zero full-range
+-    /// pumping; falls back automatically to `coarse` if local contrast is flat).
+-    fn hill_climb(x: f32, y: f32, current: u32, lens: &Lens) -> Self {
++    /// Directional local hill-climbing refocus around `current` (fast, zero
++    /// backwards breathing, zero full-range pumping; falls back automatically
++    /// to `coarse` if local contrast is flat).
++    fn hill_climb(
++        x: f32,
++        y: f32,
++        current: u32,
++        lens: &Lens,
++        preferred_dir: i32,
++        tight_roi: bool,
++    ) -> Self {
+         let (coarse_step, fine_step, hill_step) = Self::steps_for(lens);
+         let lo = *lens.travel.start();
+         let hi = *lens.travel.end();
+         let center = current.clamp(lo, hi);
+-        let plus_pos = center.saturating_add(hill_step).min(hi);
+-        let minus_pos = center.saturating_sub(hill_step).max(lo);
++        let mut first_dir = if preferred_dir < 0 { -1 } else { 1 };
++        let mut first_pos = step_in_dir(center, first_dir, hill_step, lo, hi);
++        let mut second_pos = step_in_dir(center, -first_dir, hill_step, lo, hi);
++        if first_pos == center && second_pos != center {
++            first_dir = -first_dir;
++            first_pos = second_pos;
++            second_pos = center;
++        }
+         Self {
+             x,
+             y,
++            start_pos: center,
++            tight_roi,
+             target: center,
+             wait: 0,
+             held: 0,
+@@ -597,9 +648,10 @@ impl Sweep {
+             phase: AfPhase::HillProbe {
+                 center,
+                 center_score: None,
+-                plus_pos,
+-                plus_score: None,
+-                minus_pos,
++                first_dir,
++                first_pos,
++                first_score: None,
++                second_pos,
+                 step: hill_step,
+             },
+         }
+@@ -609,9 +661,16 @@ impl Sweep {
+         self.travel.end().saturating_sub(*self.travel.start())
+     }
+ 
+-    fn start_fine(&mut self, best: u32, half_width: u32, current: u32) -> AfAction {
++    fn start_fine(
++        &mut self,
++        best: u32,
++        half_width: u32,
++        current: u32,
++        seed: Option<(u32, f32)>,
++    ) -> AfAction {
+         // Keep the fine bracket tight (~5 points) and finish with 3-point
+-        // parabolic interpolation for sub-step accuracy in ~8-10 frames.
++        // parabolic interpolation; reuse the freshly measured score at `current`
++        // if it coincides with the first fine grid point (saves 2 frames).
+         let half = half_width.min(self.coarse_step).max(self.fine_step * 2);
+         let lo = best.saturating_sub(half).max(*self.travel.start());
+         let hi = best.saturating_add(half).min(*self.travel.end());
+@@ -620,13 +679,24 @@ impl Sweep {
+         if positions.len() <= 1 {
+             return AfAction::Done(best);
+         }
+-        let first = positions[0];
++        let mut scores = Vec::with_capacity(positions.len());
++        let mut next = 1usize;
++        let first = if let Some((seed_pos, seed_sc)) = seed
++            && seed_pos.abs_diff(positions[0]) <= (self.fine_step / 2).max(1)
++            && positions.len() >= 2
++        {
++            scores.push((seed_pos, seed_sc));
++            next = 2;
++            positions[1]
++        } else {
++            positions[0]
++        };
+         let wait = settle_frames(current, first, self.span());
+         self.target = first;
+         self.phase = AfPhase::Fine {
+             positions,
+-            next: 1,
+-            scores: Vec::new(),
++            next,
++            scores,
+         };
+         AfAction::Move(first, wait)
+     }
+@@ -653,6 +723,46 @@ impl Sweep {
+         AfAction::Move(first, wait)
+     }
+ 
++    fn enter_hill_climb(
++        &mut self,
++        dir: i32,
++        start_score: f32,
++        best_pos: u32,
++        best_score: f32,
++        step_sz: u32,
++        current: u32,
++    ) -> AfAction {
++        let lo = *self.travel.start();
++        let hi = *self.travel.end();
++        let span = self.span();
++        let next_step = (step_sz * 7 / 5)
++            .max(step_sz + 1)
++            .min(self.coarse_step * 3 / 2);
++        let next_pos = step_in_dir(best_pos, dir, next_step, lo, hi);
++        if next_pos == best_pos {
++            if best_score < 0.08 && best_score < start_score * 1.25 + 0.03 {
++                return self.start_coarse(current);
++            }
++            return self.start_fine(
++                best_pos,
++                step_sz.max(self.coarse_step),
++                current,
++                (current == best_pos).then_some((best_pos, best_score)),
++            );
++        }
++        self.target = next_pos;
++        self.phase = AfPhase::HillClimb {
++            dir,
++            step: next_step,
++            start_score,
++            best_pos,
++            best_score,
++            falling: 0,
++            steps_taken: 1,
++        };
++        AfAction::Move(next_pos, settle_frames(current, next_pos, span))
++    }
++
+     /// Advances the AF state machine with the focus `score` measured at `current`.
+     fn advance(&mut self, score: f32, current: u32) -> AfAction {
+         let lo = *self.travel.start();
+@@ -679,46 +789,56 @@ impl Sweep {
+             AfPhase::HillProbe {
+                 center,
+                 center_score,
+-                plus_pos,
+-                plus_score,
+-                minus_pos,
++                first_dir,
++                first_pos,
++                first_score,
++                second_pos,
+                 step,
+             } => {
+                 if center_score.is_none() {
+                     *center_score = Some(score);
+-                    if *plus_pos != *center {
+-                        let next = *plus_pos;
+-                        self.target = next;
+-                        return AfAction::Move(next, settle_frames(current, next, span));
+-                    }
+-                    *plus_score = Some(score);
+-                    if *minus_pos != *center {
+-                        let next = *minus_pos;
++                    if *first_pos != *center {
++                        let next = *first_pos;
+                         self.target = next;
+                         return AfAction::Move(next, settle_frames(current, next, span));
+                     }
+                     return AfAction::Done(*center);
+                 }
+-                if plus_score.is_none() {
+-                    *plus_score = Some(score);
+-                    if *minus_pos != *center {
+-                        let next = *minus_pos;
++                if first_score.is_none() {
++                    let c_sc = center_score.unwrap_or(0.0);
++                    *first_score = Some(score);
++                    let f_dir = *first_dir;
++                    let f_pos = *first_pos;
++                    let step_sz = *step;
++                    // Early directional uphill exit: when our preferred probe
++                    // step already gained clear sharpness, climb immediately
++                    // without probing backwards (saves 2 frames & kills breathing).
++                    if score > c_sc * 1.06 + 0.025 {
++                        return self.enter_hill_climb(f_dir, c_sc, f_pos, score, step_sz, current);
++                    }
++                    if *second_pos != *center {
++                        let next = *second_pos;
+                         self.target = next;
+                         return AfAction::Move(next, settle_frames(current, next, span));
+                     }
+                 }
+                 let c_pos = *center;
+                 let c_sc = center_score.unwrap_or(0.0);
+-                let p_pos = *plus_pos;
+-                let p_sc = plus_score.unwrap_or(c_sc);
+-                let m_pos = *minus_pos;
+-                let m_sc = if m_pos != c_pos { score } else { c_sc };
++                let f_dir = *first_dir;
++                let f_pos = *first_pos;
++                let f_sc = first_score.unwrap_or(c_sc);
++                let s_pos = *second_pos;
++                let s_sc = if s_pos != c_pos { score } else { c_sc };
+                 let step_sz = *step;
+ 
+                 // Already seated on a crisp local peak: fit parabola directly.
+-                let min_side = p_sc.min(m_sc);
+-                if c_sc >= p_sc * 1.02 && c_sc >= m_sc * 1.02 && c_sc > min_side * 1.04 + 1e-4 {
+-                    let mut pts = vec![(m_pos, m_sc), (c_pos, c_sc), (p_pos, p_sc)];
++                let min_side = f_sc.min(s_sc);
++                if c_sc >= 0.08
++                    && c_sc >= f_sc * 1.03
++                    && c_sc >= s_sc * 1.03
++                    && c_sc > min_side * 1.06 + 0.025
++                {
++                    let mut pts = vec![(s_pos, s_sc), (c_pos, c_sc), (f_pos, f_sc)];
+                     pts.sort_by_key(|&(pos, _)| pos);
+                     pts.dedup_by_key(|p| p.0);
+                     let best_idx = pts
+@@ -729,40 +849,12 @@ impl Sweep {
+                     return AfAction::Done(parabolic_peak(&pts, best_idx));
+                 }
+ 
+-                // Clear upward slope on one side: climb monotonically.
+-                if p_sc > c_sc * 1.04 && p_sc >= m_sc {
+-                    let next_step = (step_sz * 3 / 2).max(step_sz + 1).min(self.coarse_step * 2);
+-                    let next_pos = p_pos.saturating_add(next_step).min(hi);
+-                    if next_pos == p_pos {
+-                        return self.start_fine(p_pos, step_sz.max(self.coarse_step), current);
+-                    }
+-                    self.target = next_pos;
+-                    self.phase = AfPhase::HillClimb {
+-                        dir: 1,
+-                        step: next_step,
+-                        best_pos: p_pos,
+-                        best_score: p_sc,
+-                        falling: 0,
+-                        steps_taken: 1,
+-                    };
+-                    return AfAction::Move(next_pos, settle_frames(current, next_pos, span));
++                // Clear upward slope on the opposite probe side: climb monotonically.
++                if s_pos != c_pos && s_sc > c_sc * 1.06 + 0.025 && s_sc >= f_sc {
++                    return self.enter_hill_climb(-f_dir, c_sc, s_pos, s_sc, step_sz, current);
+                 }
+-                if m_sc > c_sc * 1.04 {
+-                    let next_step = (step_sz * 3 / 2).max(step_sz + 1).min(self.coarse_step * 2);
+-                    let next_pos = m_pos.saturating_sub(next_step).max(lo);
+-                    if next_pos == m_pos {
+-                        return self.start_fine(m_pos, step_sz.max(self.coarse_step), current);
+-                    }
+-                    self.target = next_pos;
+-                    self.phase = AfPhase::HillClimb {
+-                        dir: -1,
+-                        step: next_step,
+-                        best_pos: m_pos,
+-                        best_score: m_sc,
+-                        falling: 0,
+-                        steps_taken: 1,
+-                    };
+-                    return AfAction::Move(next_pos, settle_frames(current, next_pos, span));
++                if f_sc > c_sc * 1.05 + 0.02 && f_sc > s_sc * 1.02 {
++                    return self.enter_hill_climb(f_dir, c_sc, f_pos, f_sc, step_sz, current);
+                 }
+ 
+                 // Flat or heavily defocused: escalate seamlessly to smart coarse sweep.
+@@ -771,6 +863,7 @@ impl Sweep {
+             AfPhase::HillClimb {
+                 dir,
+                 step,
++                start_score,
+                 best_pos,
+                 best_score,
+                 falling,
+@@ -786,24 +879,27 @@ impl Sweep {
+                     *best_score = score;
+                     cur_best = at;
+                     *falling = 0;
+-                    *step = (cur_step * 3 / 2)
++                    *step = (cur_step * 7 / 5)
+                         .max(cur_step + 1)
+-                        .min(self.coarse_step * 2);
++                        .min(self.coarse_step * 3 / 2);
+                     cur_step = *step;
+-                } else if score < *best_score * 0.90 || *falling >= 1 {
++                } else if score < *best_score * 0.92 || *falling >= 1 {
+                     hit_peak = true;
+                 } else {
+                     *falling += 1;
+                 }
+                 *steps_taken += 1;
+-                let next_pos = if cur_dir > 0 {
+-                    at.saturating_add(cur_step).min(hi)
+-                } else {
+-                    at.saturating_sub(cur_step).max(lo)
+-                };
++                let next_pos = step_in_dir(at, cur_dir, cur_step, lo, hi);
+                 if hit_peak || next_pos == at || *steps_taken >= 10 {
+-                    let half_w = cur_step.max(self.coarse_step);
+-                    return self.start_fine(cur_best, half_w, current);
++                    // Reject tiny low-contrast noise blips in deeply defocused
++                    // dark scenes: escalate to coarse sweep to find the real peak.
++                    let weak_blip = *best_score < 0.08
++                        || (*steps_taken <= 2 && *best_score < *start_score * 1.15 + 0.03);
++                    if weak_blip {
++                        return self.start_coarse(current);
++                    }
++                    let half_w = cur_step.min(self.coarse_step).max(self.fine_step * 2);
++                    return self.start_fine(cur_best, half_w, current, Some((at, score)));
+                 }
+                 self.target = next_pos;
+                 AfAction::Move(next_pos, settle_frames(current, next_pos, span))
+@@ -835,16 +931,16 @@ impl Sweep {
+                 let best_score = scores[*best_idx].1;
+                 let best_pos = scores[*best_idx].0;
+                 let n = scores.len();
+-                let interior_peak_done = n >= 5
++                let interior_peak_done = n >= 4
+                     && *best_idx > 0
+-                    && best_score > *min_score * 1.35 + 0.02
+-                    && score < best_score * 0.78
++                    && best_score > *min_score * 1.25 + 0.015
++                    && score < best_score * 0.80
+                     && *falling >= 2;
+                 let rail_peak_done =
+-                    n >= 4 && *best_idx == 0 && best_score > score * 1.45 + 0.02 && *falling >= 3;
++                    n >= 4 && *best_idx == 0 && best_score > score * 1.32 + 0.015 && *falling >= 2;
+ 
+                 if *next >= positions.len() || interior_peak_done || rail_peak_done {
+-                    return self.start_fine(best_pos, self.coarse_step, current);
++                    return self.start_fine(best_pos, self.coarse_step, current, Some((at, score)));
+                 }
+                 let next_pos = positions[*next];
+                 *next += 1;
+@@ -1030,7 +1126,7 @@ impl Session {
+             (Some(lens), FocusMode::Macro) => (*lens.travel.end(), None),
+             (Some(lens), FocusMode::Auto | FocusMode::Continuous) => (
+                 lens.start,
+-                (!self.af_lock).then(|| Sweep::coarse(0.5, 0.5, lens.start, lens)),
++                (!self.af_lock).then(|| Sweep::hill_climb(0.5, 0.5, lens.start, lens, 1, false)),
+             ),
+             (None, _) => (0, None),
+         };
+@@ -1063,6 +1159,10 @@ impl Session {
+         let mut caf_last_sweep = Instant::now();
+         let mut af_target = (0.5f32, 0.5f32);
+         let mut af_tap_at: Option<Instant> = None;
++        let mut af_scratch = isp::AfScratch::default();
++        let mut subject_tracker = isp::SubjectTracker::new();
++        let mut last_af_dir: i32 = 1;
++        let mut tracked_moved_far = false;
+         let mut last_high: f32 = 0.0;
+         let mut last_demand: f32 = 1.0;
+         loop {
+@@ -1083,26 +1183,21 @@ impl Session {
+             if let Some(turn) = desired_preview_rotation
+                 && turn != device.camera.rotation
+             {
++                let old_rot = device.camera.rotation;
+                 // Keep the cached mount and any photo being developed immutable.
+                 if let Some(active) = &mut sweep {
+-                    active.turn(device.camera.rotation, turn, camera.mirror);
++                    active.turn(old_rot, turn, camera.mirror);
+                 }
+                 if let Some((mx, my)) = self.meter_point {
+-                    self.meter_point = Some(turn_point(
+-                        mx,
+-                        my,
+-                        device.camera.rotation,
+-                        turn,
+-                        camera.mirror,
+-                    ));
++                    self.meter_point = Some(turn_point(mx, my, old_rot, turn, camera.mirror));
+                 }
+-                af_target = turn_point(
+-                    af_target.0,
+-                    af_target.1,
+-                    device.camera.rotation,
+-                    turn,
+-                    camera.mirror,
+-                );
++                af_target = turn_point(af_target.0, af_target.1, old_rot, turn, camera.mirror);
++                let delta_turn = if camera.mirror {
++                    old_rot + 360 - turn
++                } else {
++                    turn + 360 - old_rot
++                } % 360;
++                subject_tracker.turn(delta_turn / 90);
+                 Arc::make_mut(&mut device.camera).rotation = turn;
+             }
+             let view = device.camera.clone();
+@@ -1132,7 +1227,13 @@ impl Session {
+                     Request::Open(next) if next != id => return Ok(Stop::Open(next)),
+                     Request::Open(_) => {}
+                     Request::Close => return Ok(Stop::Close),
+-                    Request::Zoom(zoom) => self.zoom = zoom,
++                    Request::Zoom(zoom) => {
++                        if (zoom - self.zoom).abs() > 0.05 {
++                            subject_tracker.reset();
++                            tracked_moved_far = false;
++                        }
++                        self.zoom = zoom;
++                    }
+                     Request::Focus(x, y) => {
+                         if !self.af_lock
+                             && matches!(self.focus_mode, FocusMode::Auto | FocusMode::Continuous)
+@@ -1148,9 +1249,11 @@ impl Session {
+                             } else {
+                                 0.5
+                             };
+-                            sweep = Some(Sweep::coarse(x, y, focus, lens));
++                            sweep = Some(Sweep::hill_climb(x, y, focus, lens, last_af_dir, true));
+                             af_target = (x, y);
+                             af_tap_at = Some(Instant::now());
++                            subject_tracker.arm_pending(x, y);
++                            tracked_moved_far = false;
+                             caf_baseline = None;
+                             caf_trigger_streak = 0;
+                             caf_needs_refocus = false;
+@@ -1169,7 +1272,14 @@ impl Session {
+                             && matches!(self.focus_mode, FocusMode::Auto | FocusMode::Continuous)
+                             && let Some(lens) = &camera.lens
+                         {
+-                            sweep = Some(Sweep::hill_climb(af_target.0, af_target.1, focus, lens));
++                            sweep = Some(Sweep::hill_climb(
++                                af_target.0,
++                                af_target.1,
++                                focus,
++                                lens,
++                                last_af_dir,
++                                subject_tracker.is_active(),
++                            ));
+                             caf_baseline = None;
+                             caf_trigger_streak = 0;
+                             caf_needs_refocus = false;
+@@ -1194,6 +1304,8 @@ impl Session {
+                         self.awb_lock = awb;
+                         if af {
+                             sweep = None;
++                            subject_tracker.reset();
++                            tracked_moved_far = false;
+                         }
+                         if ae {
+                             settled = true;
+@@ -1241,6 +1353,8 @@ impl Session {
+                     }
+                     Request::SetFocusMode(mode) => {
+                         self.focus_mode = mode;
++                        subject_tracker.reset();
++                        tracked_moved_far = false;
+                         if let Some(lens) = &camera.lens {
+                             match mode {
+                                 FocusMode::Manual(t) => {
+@@ -1260,7 +1374,14 @@ impl Session {
+                                 }
+                                 FocusMode::Auto | FocusMode::Continuous => {
+                                     if !self.af_lock {
+-                                        sweep = Some(Sweep::coarse(0.5, 0.5, focus, lens));
++                                        sweep = Some(Sweep::hill_climb(
++                                            0.5,
++                                            0.5,
++                                            focus,
++                                            lens,
++                                            last_af_dir,
++                                            false,
++                                        ));
+                                         af_target = (0.5, 0.5);
+                                         af_tap_at = None;
+                                         caf_baseline = None;
+@@ -1416,6 +1537,32 @@ impl Session {
+             }
+             isp::update_preview_ltm(&stats, &mut rendering, exposure.gain, exposure.digital);
+             let iso = (exposure.gain * exposure.digital).max(1.0);
++            // 2D spatial subject tracking (15 Hz): keeps focus ROI locked onto a
++            // tapped object as it moves across the frame (or the phone pans).
++            if subject_tracker.is_active()
++                && !self.af_lock
++                && matches!(self.focus_mode, FocusMode::Auto | FocusMode::Continuous)
++                && sequence.is_multiple_of(TRACK_EVERY)
++            {
++                match subject_tracker.update(bgra, pw, ph, sweep.is_some()) {
++                    isp::TrackUpdate::Tracked { x, y, moved_far } => {
++                        af_target = (x, y);
++                        tracked_moved_far = moved_far;
++                        if let Some(active) = &mut sweep {
++                            active.x = x;
++                            active.y = y;
++                        }
++                    }
++                    isp::TrackUpdate::Occluded => {}
++                    isp::TrackUpdate::Lost => {
++                        af_target = (0.5, 0.5);
++                        af_tap_at = None;
++                        tracked_moved_far = false;
++                        caf_baseline = None;
++                        caf_trigger_streak = 0;
++                    }
++                }
++            }
+             if let Some(active) = &mut sweep {
+                 if !settled && active.held < SWEEP_HOLD {
+                     active.held += 1;
+@@ -1425,8 +1572,29 @@ impl Session {
+                     active.ae_defers += 1;
+                 } else {
+                     active.ae_defers = 0;
+-                    if step_sweep(active, bgra, pw, ph, iso, &device, &mut focus).map_err(failed)? {
++                    if step_sweep(
++                        active,
++                        &mut af_scratch,
++                        bgra,
++                        pw,
++                        ph,
++                        iso,
++                        &device,
++                        &mut focus,
++                    )
++                    .map_err(failed)?
++                    {
++                        if let Some(dir) = active.direction(focus) {
++                            last_af_dir = dir;
++                        }
++                        let (lock_x, lock_y) = (active.x, active.y);
+                         sweep = None;
++                        if subject_tracker.is_pending() {
++                            subject_tracker.lock_sharp(bgra, pw, ph, lock_x, lock_y);
++                        } else if subject_tracker.is_active() {
++                            subject_tracker.on_af_locked(bgra, pw, ph, lock_x, lock_y);
++                        }
++                        tracked_moved_far = false;
+                         caf_last_sweep = Instant::now();
+                         caf_baseline = None;
+                         caf_trigger_streak = 0;
+@@ -1436,15 +1604,26 @@ impl Session {
+                 }
+             } else if matches!(self.focus_mode, FocusMode::Auto | FocusMode::Continuous)
+                 && !self.af_lock
++                && !subject_tracker.is_occluded()
+                 && settled
+                 && shots.is_empty()
+                 && sequence.is_multiple_of(CAF_CHECK_EVERY)
+                 && let Some(lens) = &camera.lens
+             {
+-                let sharp = isp::focus_score(bgra, pw, ph, af_target.0, af_target.1, iso);
++                let tracking = subject_tracker.is_active();
++                let sharp = isp::focus_score_with_scratch(
++                    &mut af_scratch,
++                    bgra,
++                    pw,
++                    ph,
++                    af_target.0,
++                    af_target.1,
++                    iso,
++                    tracking,
++                );
+                 let luma = stats.mean;
+                 let sig = stats.scene_signature();
+-                match &caf_baseline {
++                match &mut caf_baseline {
+                     None => {
+                         caf_baseline = Some((sharp, luma, sig));
+                         caf_trigger_streak = 0;
+@@ -1454,39 +1633,74 @@ impl Session {
+                         let sig_diff = base_sig
+                             .as_ref()
+                             .zip(sig.as_ref())
+-                            .map_or(0.0, |(a, b)| isp::signature_diff(a, b));
+-                        let tap_held = self.focus_mode == FocusMode::Auto && af_tap_at.is_some();
+-                        let tap_grace = af_tap_at.is_some_and(|t| t.elapsed() < CAF_TAP_HOLD);
+-                        let (sig_thresh, sharp_drop) = if tap_held {
+-                            (0.22, 0.55)
++                            .map_or(0.0, |(a, b)| {
++                                isp::signature_diff_at(a, b, af_target.0, af_target.1)
++                            });
++                        let tap_held =
++                            !tracking && self.focus_mode == FocusMode::Auto && af_tap_at.is_some();
++                        let tap_grace =
++                            !tracking && af_tap_at.is_some_and(|t| t.elapsed() < CAF_TAP_HOLD);
++                        let (sig_thresh, sharp_drop) = if tracking && tracked_moved_far {
++                            (0.11, 0.82)
++                        } else if tracking {
++                            (0.14, 0.74)
++                        } else if tap_held {
++                            (0.22, 0.58)
+                         } else if self.focus_mode == FocusMode::Continuous {
+-                            (0.12, 0.72)
++                            (0.12, 0.74)
+                         } else {
+-                            (0.15, 0.68)
++                            (0.15, 0.70)
+                         };
+-                        let sharp_changed =
+-                            sharp < base_sharp * sharp_drop || sharp > base_sharp * 1.55;
+-                        let luma_changed = (luma - base_luma).abs() > base_luma.max(0.025) * 0.28;
+-                        let scene_changed = sig_diff >= sig_thresh || sharp_changed || luma_changed;
++                        // Suppress spurious hunting when sharpness only improves
++                        // on a static scene; require concurrent scene shift.
++                        let sharp_dropped = sharp < *base_sharp * sharp_drop;
++                        let sharp_jumped =
++                            sharp > *base_sharp * 1.60 && sig_diff >= sig_thresh * 0.65;
++                        let luma_changed =
++                            (luma - *base_luma).abs() > base_luma.max(0.025) * 0.28;
++                        let abrupt_defocus = sharp < *base_sharp * 0.55 && sig_diff >= 0.16;
++                        let scene_changed =
++                            sig_diff >= sig_thresh || sharp_dropped || sharp_jumped || luma_changed;
+                         if scene_changed && !tap_grace {
+-                            caf_trigger_streak += 1;
+-                            caf_needs_refocus = sharp < base_sharp * 0.65 || sig_diff >= 0.22;
++                            caf_trigger_streak = if abrupt_defocus {
++                                caf_trigger_streak.saturating_add(2)
++                            } else {
++                                caf_trigger_streak.saturating_add(1)
++                            };
++                            caf_needs_refocus = sharp < *base_sharp * 0.68 || sig_diff >= 0.20;
+                         } else {
+                             caf_trigger_streak = 0;
+                             caf_needs_refocus = false;
++                            // Slow baseline adaptation while steady prevents ambient
++                            // lighting drift from causing delayed false triggers.
++                            let sharp_alpha = if sharp > *base_sharp { 0.12 } else { 0.03 };
++                            *base_sharp += (sharp - *base_sharp) * sharp_alpha;
++                            *base_luma += (luma - *base_luma) * 0.06;
++                            if let (Some(bs), Some(cs)) = (base_sig.as_mut(), sig.as_ref()) {
++                                for (b, &c) in bs.iter_mut().zip(cs.iter()) {
++                                    *b += (c - *b) * 0.06;
++                                }
++                            }
+                         }
+-                        let cooldown = if self.focus_mode == FocusMode::Continuous {
++                        let cooldown = if self.focus_mode == FocusMode::Continuous || tracking {
+                             CAF_COOLDOWN_CONTINUOUS
+                         } else {
+                             CAF_COOLDOWN_AUTO
+                         };
+                         if caf_trigger_streak >= 2 && caf_last_sweep.elapsed() >= cooldown {
+-                            // Once a tapped scene moves away, resume center tracking.
++                            // Once an untextured tap scene moves away, resume center tracking.
+                             if tap_held {
+                                 af_target = (0.5, 0.5);
+                                 af_tap_at = None;
+                             }
+-                            sweep = Some(Sweep::hill_climb(af_target.0, af_target.1, focus, lens));
++                            sweep = Some(Sweep::hill_climb(
++                                af_target.0,
++                                af_target.1,
++                                focus,
++                                lens,
++                                last_af_dir,
++                                tracking,
++                            ));
+                             caf_baseline = None;
+                             caf_trigger_streak = 0;
+                             caf_needs_refocus = false;
+@@ -1781,8 +1995,10 @@ impl Session {
+ 
+ /// Measures the frame for the AF search and advances the lens; returns true
+ /// once the lens is locked at the sharpest position found.
++#[allow(clippy::too_many_arguments)]
+ fn step_sweep(
+     sweep: &mut Sweep,
++    scratch: &mut isp::AfScratch,
+     bgra: &[u8],
+     width: usize,
+     height: usize,
+@@ -1795,7 +2011,16 @@ fn step_sweep(
+         return Ok(false);
+     }
+     let score = if sweep.started {
+-        isp::focus_score(bgra, width, height, sweep.x, sweep.y, iso)
++        isp::focus_score_with_scratch(
++            scratch,
++            bgra,
++            width,
++            height,
++            sweep.x,
++            sweep.y,
++            iso,
++            sweep.tight_roi,
++        )
+     } else {
+         0.0
+     };
+@@ -2112,15 +2337,18 @@ mod burst_tests {
+             let d = (pos as f32 - peak) / 550.0;
+             2.0 + 80.0 * (-0.5 * d * d).exp()
+         };
+-        let (found, frames) =
+-            simulate_af(Sweep::hill_climb(0.5, 0.5, 1500, &lens), 1500, smooth_hill);
++        let (found, frames) = simulate_af(
++            Sweep::hill_climb(0.5, 0.5, 1500, &lens, 1, false),
++            1500,
++            smooth_hill,
++        );
+         assert!(
+             found.abs_diff(peak as u32) <= 35,
+             "hill-climb expected ~{peak}, got {found} in {frames} frames"
+         );
+         assert!(
+-            frames <= 26,
+-            "hill-climb should finish quickly, took {frames} frames"
++            frames <= 22,
++            "directional hill-climb should finish quickly, took {frames} frames"
+         );
+ 
+         // Far narrow peak where local slope at 500 is completely flat: must
+@@ -2130,10 +2358,119 @@ mod burst_tests {
+             let d = (pos as f32 - far_peak) / 140.0;
+             4.0 + 90.0 * (-0.5 * d * d).exp()
+         };
+-        let (found_far, _) = simulate_af(Sweep::hill_climb(0.5, 0.5, 500, &lens), 500, flat_far);
++        let (found_far, _) = simulate_af(
++            Sweep::hill_climb(0.5, 0.5, 500, &lens, 1, false),
++            500,
++            flat_far,
++        );
+         assert!(
+             found_far.abs_diff(far_peak as u32) <= 35,
+             "flat-blur fallback expected ~{far_peak}, got {found_far}"
+         );
+     }
++
++    #[test]
++    fn directional_hill_probe_eliminates_backwards_breathing_and_locks_fast_on_s9() {
++        let imx345 = Lens {
++            entity: String::new(),
++            travel: 320..=3300,
++            start: 960,
++        };
++        // 1. Uphill in preferred_dir (+1): must NEVER step backwards below start (960)
++        // during probe/climb, eliminating visible focus breathing.
++        let peak = 1620.0f32;
++        let optics = |pos: u32| -> f32 {
++            let d = (pos as f32 - peak) / 380.0;
++            2.0 + 85.0 * (-0.5 * d * d).exp()
++        };
++        let mut sweep = Sweep::hill_climb(0.5, 0.5, 960, &imx345, 1, true);
++        let mut focus = 960u32;
++        let mut min_visited = focus;
++        let mut frames = 0usize;
++        for _ in 0..100 {
++            frames += 1;
++            if sweep.wait > 0 {
++                sweep.wait -= 1;
++                continue;
++            }
++            let sc = optics(focus);
++            match sweep.advance(sc, focus) {
++                AfAction::Move(pos, wait) => {
++                    focus = pos;
++                    min_visited = min_visited.min(pos);
++                    sweep.wait = wait;
++                }
++                AfAction::Done(best) => {
++                    focus = best;
++                    break;
++                }
++            }
++        }
++        assert!(
++            min_visited >= 960,
++            "preferred uphill probe breathed backwards to {min_visited} < 960"
++        );
++        assert!(
++            focus.abs_diff(peak as u32) <= 30,
++            "expected ~{peak}, got {focus} in {frames} frames"
++        );
++        assert!(
++            frames <= 20,
++            "non-breathing climb should lock in <= 20 frames, took {frames}"
++        );
++
++        // 2. Tap on already-focused subject near 960: locks in <= 6 frames (~200 ms).
++        let at_peak = |pos: u32| -> f32 {
++            let d = (pos as f32 - 975.0) / 160.0;
++            3.0 + 90.0 * (-0.5 * d * d).exp()
++        };
++        let (locked, lock_frames) = simulate_af(
++            Sweep::hill_climb(0.5, 0.5, 960, &imx345, 1, true),
++            960,
++            at_peak,
++        );
++        assert!(
++            locked.abs_diff(975) <= 25,
++            "in-focus tap expected ~975, got {locked}"
++        );
++        assert!(
++            lock_frames <= 6,
++            "in-focus tap should verify & lock in <= 6 frames, took {lock_frames}"
++        );
++
++        // 3. Narrow f/1.5 macro peak at 2850 starting from start=960: escalates cleanly.
++        let macro_peak = |pos: u32| -> f32 {
++            let d = (pos as f32 - 2850.0) / 110.0;
++            3.0 + 95.0 * (-0.5 * d * d).exp()
++        };
++        let (macro_locked, macro_frames) = simulate_af(
++            Sweep::hill_climb(0.5, 0.5, 960, &imx345, 1, false),
++            960,
++            macro_peak,
++        );
++        assert!(
++            macro_locked.abs_diff(2850) <= 35,
++            "macro peak expected ~2850, got {macro_locked} in {macro_frames} frames"
++        );
++
++        // 4. Deep-defocus dark-room noise blip near macro rail (0.95 = 3151) must
++        // NOT cause a false lock at 3027; must escalate and lock onto real peak at 1570.
++        let real_peak = 1570.0f32;
++        let dark_with_blip = |pos: u32| -> f32 {
++            let d = (pos as f32 - real_peak) / 220.0;
++            let main_peak = 22.0 * (-0.5 * d * d).exp();
++            let blip_d = (pos as f32 - 3027.0) / 55.0;
++            let blip = 0.045 * (-0.5 * blip_d * blip_d).exp();
++            0.015 + main_peak + blip
++        };
++        let (recovered, _) = simulate_af(
++            Sweep::hill_climb(0.5, 0.5, 3151, &imx345, 1, false),
++            3151,
++            dark_with_blip,
++        );
++        assert!(
++            recovered.abs_diff(real_peak as u32) <= 35,
++            "deep-defocus recovery trapped on noise blip: got {recovered}, expected ~{real_peak}"
++        );
++    }
+ }
