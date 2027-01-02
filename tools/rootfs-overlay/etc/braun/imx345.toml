@@ -4,6 +4,15 @@ zoom = 1.0
 
 [focus]
 # 12-bit closed-loop Hall DAC (0..4095); trims mechanical end-stops past infinity/macro.
-# Factory initialCode=300 (10b -> ~1200 12b), indoor/room ~860, macro ~2900.
+# Factory initialCode=300 (10b -> ~1200 12b), indoor/room ~860-1400, macro ~2900.
 travel = [320, 3300]
 start = 960
+
+[pdaf]
+# Sony IMX345 Dual-Pixel (2PD) VC=1 RAW10 stream (4032x756 = 2016 L/R pairs x 756 rows).
+# Calibrated live on S9+ (cross-row smooth zero-mean SAD): f/1.5 DCC=620, f/2.4 DCC=345 DAC/pair.
+width = 4032
+height = 756
+dcc = 620.0
+dcc_narrow = 345.0
+aperture_sysfs = "/sys/bus/i2c/devices/4-004c/aperture"

@@ -2,7 +2,7 @@
 
 - **目标机型**：Samsung Galaxy S9+ 国行/港版（`SM-G9650` / `star2qltechn`，Snapdragon 845 `SDM845` + 6 GB RAM + 6.2" `S6E3HA8` WQHD+ AMOLED）
 - **操作系统与内核**：Arch Linux ARM + Denial Mobile / `linux-sdm845` (`7.1.0-rc1-ztos-sdm845`)
-- **最终发布版镜像**：`DenialBoot-S9-G9650-final-cam9.img`（`SHA-256: 56c51f24ddfa0daadced10a45a482e881ee5354727e6506736762e83b806efab`）
+- **最终发布版镜像**：`DenialBoot-S9-G9650-final-cam10.img`（`SHA-256: 402baf14f7a71e60cbf8f2931189f8ad401f2c7a0f788db7c1a3faece2548a58`）
 
 ---
 
@@ -21,14 +21,14 @@
 | **后置主摄（1× 广角）** | Sony `IMX345` (`22-001a`, 12MP 3 层堆叠 `1Gb DRAM`) | 完整连续高帧率（`4032×3024@44.83fps` / `4032×2268@60.07fps` / `2016×1134@240.28fps`）+ 片上 `1Gb DRAM` 超慢动作（**`1280×720 @ 480 / 960 fps` 独立 `VC=1` 满帧 `188/188` 零告警**） | 已验证 |
 | **后置 2× 长焦** | Samsung `S5K3M3` (`23-002d`, 12MP) | 7 档高帧率模式（`4032×3024@30fps` / `4032×2268@42.52fps` / `2016×1512@62.24fps` / `1920×1080@87.97fps` / `1008×756@118.33fps`） | 已验证 |
 | **前置摄像头** | Sony `IMX320` (`23-0010`, 8MP) | 4 档高帧率模式（`3264×2448@30.01fps` / `2640×1980@37.95fps` / `1632×1224@59.94fps` / `800×600@120.30fps`），修复 `get_selection` 选区告警 | 已验证 |
-| **三摄闭环自动对焦 & 2D 追踪** | 3× `AK7375/AK7374/AK7372` (`4-000c` / `7-000f` / `7-000c`) | 全三摄 12-bit (`0..4095`) 闭环 Hall VCM 行程标定（`imx345 [320,3300]/960`、`s5k3m3 [200,2900]/720`、`imx320 [180,2500]/640`）+ 定制优化 `braun`（2D 16×16 ZNCC 目标对焦追踪、无呼吸方向记忆爬山、高光散景抑制、ROI 加权零拉风箱 CAF 与弱光深度失焦防误锁回退；`IMX345` 点按对焦 **`1207 ms → 402 ms` 提速 3.0×**） | 已验证 |
+| **三摄闭环自动对焦、2PD PDAF 与 2.5D 追踪** | 3× `AK7375/AK7374/AK7372` (`4-000c` / `7-000f` / `7-000c`) + `IMX345 VC=1` 2PD + 硬件陀螺仪 | 全三摄 12-bit (`0..4095`) 闭环 Hall VCM 行程标定 + 定制 `braun` 全套现代混合对焦与追踪：**① `IMX345` 硬件 Dual-Pixel 2PD PDAF + CDAF 混合对焦**（同步 `VC=1` `4032×756` RAW10、跨行同 Bayer 相关消除共享 FD `lag=0` 尖峰、动态读取 `f/1.5` `620` / `f/2.4` `345` DAC/pair 转换斜率，点击对焦 **`1207 ms → 376 ms`**、极限失焦恢复 **`1529 ms → 388–416 ms`** 提速 **3.7–3.9×**）；**② 纯 Rust 零依赖 `Staple + fDSST` 2.5D 尺度感知目标追踪**（32×32 FFT 5 通道 luma+HOG DCF + 8×8×8 RGB 颜色直方图 + 5 尺度金字塔并前馈物距方向至 AF）；**③ `org.steinerd.Sensors1` 硬件陀螺仪融合**（在线静止零偏估计、手抖门控、甩镜停稳瞬时重对焦与追踪前馈）；**④ Lorentzian `1/S(p)` 峰值拟合 + 多频带 `blur_ratio` 自适应步长 + 1D 恒速 `FocusKalman`**（S9+ 实机 **89/89** 单测通过） | 已验证 |
 | **后置双摄光学防抖** | Samsung `Rumba S6 Dual-OIS` (`4-0024`) | 广角 + 长焦双镜组 OIS（`FW=36380050`），支持引用计数 **Auto-OIS**（主摄自动 `STILL`、长焦自动 `ZOOM`、双摄并发 `0x03`、停流自动断电）+ 与可变光圈归中互锁 | 已验证 |
 | **后置可变光圈** | AKM `AK7372` (`4-004c`) | 物理 `f/1.5 ↔ f/2.4` 机械双光圈实时切换（含霍尔闭环反馈） | 已验证 |
 | **相机软件栈 & 方向** | `braun` (Vulkan GPU ISP) + `libcamera 0.7.2` (Adreno 630 GPU SoftISP) + `PipeWire` / `WirePlumber` | 标准主线 Linux SDM845 竖屏 `rotation`（后置 `270` → 顺时针 `90°` `3024×4032`；前置 `90` → 顺时针 `270°`+镜像 `2448×3264`）；`braun` 识别 `1× main` + `2× telephoto`；PipeWire 三摄友好命名并隐藏冗余原始 `camss` 节点 | 已验证 |
 
 ---
 
-## 二、主线 `qcom-camss` 两大底层 Bug 修复记录
+## 二、主线 `qcom-camss` 三大底层 Bug 修复与画质根治记录
 
 1. **CSIPHY D-PHY v1.2 高速率被拒（`camss-csiphy.c`）**：
    - 主线 `camss-csiphy.c` 要求 `link_freq / 4 * 1.05 < csiphy_timer_max (269.333 MHz)`，拒绝了 `>2.05 Gbps/lane` 的 D-PHY v1.2 速率，导致 `IMX345` `240 / 480 / 960 fps`（`1092 MHz/lane = 2.184 Gbps/lane`）全部返回 `-EINVAL`。
@@ -36,8 +36,11 @@
 2. **VFE170 `RDI1` 写通道静态硬件映射错配（`camss-vfe-17x.c`）**：
    - 主线 `vfe_reserve_wm()` 从 `0` 顺序分配总线写主设备（WM），导致单独开启 `VFE_LINE_RDI1`（`/dev/video1`, `VC=1`）时被错误分配到 `WM0` 而非硬件直连的 `WM1`，无法收帧。
    - 修复为将 `VFE_LINE_RDI0/1/2` 直接绑定 `WM0/1/2`，使 `IMX345` `VC=1` 可脱离 `VC=0` 独立抓满全部 **`188/188`** 帧 DRAM 超慢动作且内核零警告。
+3. **双 VC 并发推流共享上游 Subdev `s_stream` 重复调用告警（`camss-video.c`，`cam10` 新增）**：
+   - 主线 `camss-video.c` 在 `video_start_streaming` / `video_stop_streaming` 中对每个视频节点无引用计数地向上遍历调用 `v4l2_subdev_call(subdev, video, s_stream, 1/0)`。当 `IMX345` 同步开启 `/dev/video0`（`VC=0` 主图像）与 `/dev/video1`（`VC=1` 2PD PDAF）时，共享上游 `msm_csid0`、`msm_csiphy0`、`imx345` 触发 6 次 `v4l2-subdev.c:484 call_s_stream` `WARN_ON` 串口栈回溯（阻塞约 `950 ms`），且先关一路会提前停掉传感器。
+   - 在 `camss-video.c` 中加入带互斥锁与失败回滚的 `camss_subdev_stream_get()` / `put()` 引用计数（仅在 `0→1` 启动、`1→0` 停止），实测 **`dmesg` 相机告警归零**，`IMX345` 双 VC 开启延迟从 **`1304 ms` 骤降至 `289–309 ms`**（**4.3× 加速**）。
 
-3. **`IMX345` 高增益（`code > 944 / 12.8×`）2×2 像素网格与边角偏色根治**：
+4. **`IMX345` 高增益（`code > 944 / 12.8×`）2×2 像素网格与边角偏色根治**：
    - 实测 `IMX345` 片上高速列 ADC 在 `0x0204 > 944`（`>12.8×`）出现陡峭斜坡饱和，导致偶数行 `Gr/R` 黑电平跌穿 64、奇数行 `B/Gb` 抬升（`16×` 下中心 `Gr-Gb=-6.2 DN / B-R=+20.8 DN`，边角达 `-25.8 / +32.3 DN`），形成 2×2 网格与红蓝边角偏色。
    - 已将 `braun` `imx345.toml` 的 `max_gain` 限幅至 `12`（`code ≤ 938`，`12×` 以上交由 `braun` 32-bit 浮点数字增益接管），并将驱动 `IMX345_AGAIN_MAX` 收紧至 `938`；实测 2-px 网格幅值骤降 **60×**（`2583 → 41`），预览与成片网格彻底消失。
 
@@ -54,22 +57,22 @@
   5. `05-patch-s2mpb02-torch.py` — `S2MPB02` 闪光灯 + `S2MPB03` 7 路相机 PMIC + `PCAL6524` 扩展 IO
   6. `06-patch-p9320-wireless.py` — `IDT P9320` 无线充电驱动与 DTS
   7. `07-patch-s9p-cameras.py` — `IMX320` 前摄（4 档至 120fps）+ `S5K3M3` 2× 长焦（7 档至 118fps）+ DTS（`rotation = 90 / 270`）
-  8. `08-patch-s9p-rear-dualcam.py` — `IMX345`（含 `240fps` 与 `480/960fps` DRAM SSM）+ `Rumba S6 Auto-OIS` + `AK7372` 双光圈 + 三摄 `AK7375` AF + `camss-csiphy.c` & `camss-vfe-17x.c` 修复（`rotation = 270`）
-  - `build_cam9.sh` / `build_cam8.sh` / `s9-builder.yaml` / `s9p_base.config`：容器化全量编译脚本与内核配置基准
+  8. `08-patch-s9p-rear-dualcam.py` — `IMX345`（含 `240fps` 与 `480/960fps` DRAM SSM）+ `Rumba S6 Auto-OIS` + `AK7372` 双光圈 + 三摄 `AK7375` AF + `camss-csiphy.c` / `camss-vfe-17x.c` / `camss-video.c`（双 VC 共享 subdev 引用计数）修复（`rotation = 270`）
+  - `build_cam10.sh` / `build_cam9.sh` / `build_cam8.sh` / `s9-builder.yaml` / `s9p_base.config`：容器化全量编译脚本与内核配置基准
 - `tools/rootfs-overlay/`：S9+ 用户态工具与配置文件全量备份（直接覆盖到 `/` 即可复原）：
   - `usr/local/bin/s9cam-ctl`、`usr/local/bin/s9-slomo`
   - `usr/lib/modules/7.1.0-rc1-ztos-sdm845/denial/ambient-display.json`（由 `systemd-tmpfiles` 每次启动同步到 `/etc/denial/ambient-display.json`）
   - `etc/udev/rules.d/90-s9p-perms.rules`、`90-s9plus-camera-hw.rules`
-  - `etc/braun/{imx345,s5k3m3,imx320}.toml` & `usr/lib/modules/7.1.0-rc1-ztos-sdm845/braun/*.toml`（三摄 `[focus]` 12-bit Hall VCM 行程标定）、`usr/share/braun/sensors/{imx345,s5k3m3,imx320}.toml`
-  - `tools/braun-af-tracking.patch` & `tools/build-braun-s9.sh`：`braun` 自动对焦与 2D ZNCC 目标对焦追踪优化补丁及一键交叉编译脚本
+  - `etc/braun/{imx345,s5k3m3,imx320}.toml` & `usr/lib/modules/7.1.0-rc1-ztos-sdm845/braun/*.toml`（三摄 `[focus]` 12-bit Hall VCM 行程标定 + `IMX345 [pdaf]` 双光圈 `f/1.5`/`f/2.4` 2PD DCC 标定）、`usr/share/braun/sensors/{imx345,s5k3m3,imx320}.toml`
+  - `tools/braun-af-tracking.patch` & `tools/build-braun-s9.sh`：`braun` 硬件 2PD PDAF 混合对焦、陀螺仪融合、Lorentzian+Kalman 优化与 `Staple + fDSST` 2.5D 目标追踪全量补丁及一键交叉编译脚本
   - `usr/share/libcamera/ipa/simple/{imx345,s5k3m3,imx320}.yaml`
   - `etc/wireplumber/wireplumber.conf.d/60-s9plus-cameras.conf`
 - `tools/oled-calibration/`：ColorMunki 实测 ICC 配置文件 `s9plus-colormunki-d65.icc`、裸 DRM 光谱测绘与 2D 空间烧屏定位工具及两份计量报告。
 
 ### 刷入与模块部署注意事项
-1. 刷入新版 `Image.gz` 时必须同步部署配套签名的 `modules-cam9.tar.gz`：
+1. 刷入新版 `Image.gz` 时必须同步部署配套签名的 `modules-cam10.tar.gz`：
    ```bash
-   sudo tar -xzf modules-cam9.tar.gz -C /usr/lib/modules
+   sudo tar -xzf modules-cam10.tar.gz -C /usr/lib/modules
    sudo chown -R root:root /usr/lib/modules/7.1.0-rc1-ztos-sdm845
    sudo depmod -a 7.1.0-rc1-ztos-sdm845
    ```
